@@ -1,0 +1,210 @@
+name: BOL4 Original Song - 7-Way Cloud Music Build
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  compose:
+    name: "1. Compose Score & Lyrics"
+    runs-on: ubuntu-latest
+    outputs:
+      duration: ${{ steps.compose.outputs.duration }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install MIDI composer dependency
+        run: pip install --no-cache-dir mido
+
+      - name: Compose 5-track arrangement & vocal score
+        id: compose
+        run: |
+          python3 src/compose.py
+          DUR=$(python3 -c "import json; print(json.load(open('build/score/vocal_score.json'))['total_duration_sec'])")
+          echo "duration=${DUR}" >> "$GITHUB_OUTPUT"
+          ls -lh build/score/
+
+      - name: Upload score bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: score-bundle
+          path: build/score/
+
+  render-instruments:
+    name: "2A. Render Stem - ${{ matrix.stem }}"
+    needs: compose
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stem:
+          - acoustic_guitar
+          - electric_piano
+          - indie_bass
+          - indie_drums
+          - sparkle_strings
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FluidSynth & SoundFont
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fluidsynth fluid-soundfont-gm libsndfile1
+
+      - name: Install Python audio DSP packages
+        run: pip install --no-cache-dir numpy soundfile pedalboard
+
+      - name: Download score bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: score-bundle
+          path: build/score
+
+      - name: Render instrumental stem with studio FX
+        run: |
+          python3 src/render_instrument.py \
+            --stem "${{ matrix.stem }}" \
+            --midi "build/score/${{ matrix.stem }}.mid" \
+            --out "build/stems/${{ matrix.stem }}.wav" \
+            --duration "${{ needs.compose.outputs.duration }}"
+          ls -lh "build/stems/${{ matrix.stem }}.wav"
+
+      - name: Upload instrumental stem
+        uses: actions/upload-artifact@v4
+        with:
+          name: stem-${{ matrix.stem }}
+          path: build/stems/${{ matrix.stem }}.wav
+
+  render-vocals:
+    name: "2B. Render Vocal - ${{ matrix.role }}"
+    needs: compose
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        role:
+          - lead_vocal
+          - harmony_vocal
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg & build tools for WORLD Vocoder
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libsndfile1 build-essential python3-dev
+
+      - name: Install open-source vocal synthesis stack
+        run: pip install --no-cache-dir numpy scipy soundfile cython pyworld edge-tts pedalboard
+
+      - name: Download score bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: score-bundle
+          path: build/score
+
+      - name: Synthesize Korean singing voice (WORLD Vocoder)
+        run: |
+          python3 src/render_vocal.py \
+            --role "${{ matrix.role }}" \
+            --score build/score/vocal_score.json \
+            --out "build/stems/${{ matrix.role }}.wav" \
+            --cache-dir build/tts_cache
+          ls -lh "build/stems/${{ matrix.role }}.wav"
+
+      - name: Upload vocal stem
+        uses: actions/upload-artifact@v4
+        with:
+          name: stem-${{ matrix.role }}
+          path: build/stems/${{ matrix.role }}.wav
+
+  mix-master-release:
+    name: "3. Mix, Master (-14 LUFS) & Release"
+    needs: [compose, render-instruments, render-vocals]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg & Python mixing tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg libsndfile1
+          pip install --no-cache-dir numpy soundfile pedalboard
+
+      - name: Download score bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: score-bundle
+          path: build/score
+
+      - name: Download all 7 concurrently rendered stems
+        uses: actions/download-artifact@v4
+        with:
+          pattern: stem-*
+          path: build/stems
+          merge-multiple: true
+
+      - name: Mix 7 stems & master to -14 LUFS
+        run: |
+          ls -lh build/stems/
+          python3 src/mix_and_master.py --stems-dir build/stems --out-dir dist
+          cp build/score/full_song.mid dist/
+          cp build/score/lyrics.lrc dist/
+          ls -lh dist/
+
+      - name: Verify audio integrity (duration & loudness)
+        run: |
+          for f in dist/*.mp3; do
+            echo "=== Verifying $f ==="
+            ffprobe -v error -show_entries format=duration,bit_rate -of default=noprint_wrappers=1 "$f"
+            ffmpeg -i "$f" -af volumedetect -f null - 2>&1 | grep -E "mean_volume|max_volume"
+          done
+
+      - name: Upload mastered release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bol4-goodbye-to-yesterdays-you-mastered
+          path: dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.${{ github.run_number }}"
+          gh release create "$TAG" dist/* \
+            --title "어제의 너에게 안녕 (Goodbye to Yesterday's You) — $TAG" \
+            --notes "BOL4 (볼빨간사춘기) 风格韩语原创独立流行歌曲，7 路 GitHub Actions 云端并发渲染（5 轨器乐 + 2 轨开源 WORLD 声码器韩语演唱），零扩散模型。
+
+          包含产物：
+          - \`bol4_goodbye_to_yesterdays_you_full.mp3\` / \`.wav\`：完整人声母带版（-14 LUFS）
+          - \`bol4_goodbye_to_yesterdays_you_instrumental.mp3\` / \`.wav\`：纯伴奏版
+          - \`bol4_goodbye_to_yesterdays_you_acapella.mp3\` / \`.wav\`：纯人声+和声版
+          - \`full_song.mid\`：完整多轨 MIDI 工程
+          - \`lyrics.lrc\`：中韩双语同步时间轴歌词"
