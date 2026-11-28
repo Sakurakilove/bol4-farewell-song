@@ -92,6 +92,7 @@ def get_fx_chain(stem_name: str) -> Pedalboard:
 
 def render_stem(stem_name: str, midi_path: Path, out_wav: Path, target_duration_sec: float):
     sf2 = find_soundfont()
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
     raw_wav = out_wav.with_suffix(".raw.wav")
     cmd = [
         "fluidsynth",
